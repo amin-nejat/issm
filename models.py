@@ -7,7 +7,7 @@ Created on Fri Aug 19 14:41:04 2022
 """
 
 import jax.numpy as jnp
-from jax import jit, lax
+from jax import jit, lax, vmap
 import jax.random as jxr
 
 import numpyro.distributions as dist
@@ -192,6 +192,183 @@ class NeuralNetEmission:
     def __call__(self, params: ParamsNNEmissions, x):
         y = self.f(params.theta,x)
         return y
+
+
+# %%
+class HistoryEncoder:
+    """Encode a complete, fixed-window history into a neural representation.
+
+    ``y_history`` has shape ``(L, N)`` and ``u_history`` has shape ``(L - 1, M)``.
+    The encoder pads the intervention sequence with a final zero row so that each
+    recorded observation has one aligned feature row.  Padding before ``L`` is
+    also zero, which makes the maximum history length an explicit model setting
+    without introducing a recurrent state update.
+    """
+    def __init__(self, N: int, M: int, max_history: int, key: jxr.PRNGKey,
+                 representation_dim: int, hidden_dim: int = 100):
+        self.N = N
+        self.M = M
+        self.max_history = max_history
+        self.representation_dim = representation_dim
+
+        initialize, self.f = stax.serial(
+            stax.Dense(hidden_dim),
+            stax.Gelu,
+            stax.Dense(hidden_dim),
+            stax.Gelu,
+            stax.Dense(representation_dim),
+        )
+        _, theta = initialize(key, (max_history * (N + M),))
+        self.params = ParamsNNEmissions(theta=theta)
+
+    def __call__(self, params: ParamsNNEmissions, y_history, u_history):
+        length = y_history.shape[0]
+        if length > self.max_history:
+            raise ValueError(
+                f"history length {length} exceeds max_history={self.max_history}"
+            )
+        if u_history.shape[0] not in (length - 1, length):
+            raise ValueError("u_history must contain L - 1 or L rows")
+
+        if u_history.shape[0] == length - 1:
+            u_aligned = jnp.concatenate(
+                [u_history, jnp.zeros((1, self.M), dtype=u_history.dtype)], axis=0
+            )
+        else:
+            u_aligned = u_history
+
+        features = jnp.concatenate([y_history, u_aligned], axis=-1)
+        features = jnp.pad(
+            features,
+            ((0, self.max_history - length), (0, 0)),
+        )
+        return self.f(params.theta, features.reshape(-1))
+
+    def encode_padded(self, params: ParamsNNEmissions, y_history, u_history):
+        """Encode a full zero-padded history buffer for use inside ``lax.scan``."""
+        if y_history.shape != (self.max_history, self.N):
+            raise ValueError("y_history must have shape (max_history, N)")
+        if u_history.shape != (self.max_history, self.M):
+            raise ValueError("u_history must have shape (max_history, M)")
+        features = jnp.concatenate([y_history, u_history], axis=-1)
+        return self.f(params.theta, features.reshape(-1))
+
+
+class LowRankHistoryResponse:
+    """Low-rank population decoder, optionally conditioned on interventions."""
+    def __init__(self, representation_dim: int, output_dim: int, rank: int,
+                 key: jxr.PRNGKey, hidden_dim: int = 100,
+                 intervention_dim: int = 0):
+        self.representation_dim = representation_dim
+        self.output_dim = output_dim
+        self.rank = rank
+        self.intervention_dim = intervention_dim
+
+        initialize, self.c = stax.serial(
+            stax.Dense(hidden_dim), stax.Gelu, stax.Dense(rank)
+        )
+        _, theta = initialize(key, (representation_dim + intervention_dim,))
+        k1, k2 = jxr.split(key)
+        self.params = ParamsNNEmissions(theta=(
+            theta,
+            jnp.zeros((output_dim,)),
+            jxr.normal(k1, (output_dim, rank)) * 0.01,
+        ))
+
+    def __call__(self, params: ParamsNNEmissions, z, u=None):
+        theta, b, V = params.theta
+        if self.intervention_dim:
+            if u is None:
+                raise ValueError("u is required for an intervention-conditioned response")
+            z = jnp.concatenate([z, u], axis=-1)
+        coefficients = self.c(theta, z)
+        return b + coefficients @ V.T
+
+
+class HistoryResponse:
+    """Generic nonlinear response map f(E(history), u)."""
+    def __init__(self, representation_dim: int, output_dim: int,
+                 intervention_dim: int, key: jxr.PRNGKey, hidden_dim: int = 100):
+        self.intervention_dim = intervention_dim
+        initialize, self.f = stax.serial(
+            stax.Dense(hidden_dim), stax.Gelu,
+            stax.Dense(hidden_dim), stax.Gelu,
+            stax.Dense(output_dim),
+        )
+        _, theta = initialize(key, (representation_dim + intervention_dim,))
+        self.params = ParamsNNEmissions(theta=theta)
+
+    def __call__(self, params: ParamsNNEmissions, z, u):
+        features = jnp.concatenate([z, u], axis=-1) if self.intervention_dim else z
+        return self.f(params.theta, features)
+
+
+class HistoryResponseModel:
+    """Generative history-response model with an interchangeable likelihood."""
+    def __init__(self, encoder, response, likelihood):
+        self.encoder = encoder
+        self.response = response
+        self.likelihood = likelihood
+        self.params = (encoder.params, response.params, likelihood.params)
+
+    def mean(self, params, y_history, u_history, u):
+        encoder_params, response_params, _ = params
+        z = self.encoder(encoder_params, y_history, u_history)
+        return self.response(response_params, z, u)
+
+    def sample(self, params, y_history, u_history, u, key):
+        mean = self.mean(params, y_history, u_history, u)
+        return self.likelihood.sample(params[2], mean, key=key)
+
+    def log_prob(self, params, y_history, u_history, u, y_next):
+        mean = self.mean(params, y_history, u_history, u)
+        return self.likelihood.log_prob(params[2], mean, y=y_next)
+
+    def sample_trajectory(self, params, y0, u, key):
+        """Sample an entire trajectory with one parallelizable ``lax.scan``."""
+        num_steps, intervention_dim = u.shape
+        if intervention_dim != self.encoder.M:
+            raise ValueError("u has the wrong intervention dimension")
+        if num_steps + 1 > self.encoder.max_history:
+            raise ValueError("max_history must be at least len(u) + 1")
+
+        y_buffer = jnp.zeros(
+            (self.encoder.max_history, self.encoder.N), dtype=y0.dtype
+        ).at[0].set(y0)
+        u_buffer = jnp.zeros(
+            (self.encoder.max_history, self.encoder.M), dtype=u.dtype
+        )
+
+        def step(carry, intervention):
+            y_buffer, u_buffer, time_index, scan_key = carry
+            sample_key, next_key = jxr.split(scan_key)
+            z = self.encoder.encode_padded(params[0], y_buffer, u_buffer)
+            mean = self.response(params[1], z, intervention)
+            y_next = self.likelihood.sample(params[2], mean, key=sample_key)
+
+            y_buffer = y_buffer.at[time_index + 1].set(y_next)
+            u_buffer = u_buffer.at[time_index].set(intervention)
+            return (y_buffer, u_buffer, time_index + 1, next_key), (y_next, mean)
+
+        (_, _, _, _), (y_next, means) = lax.scan(
+            step,
+            (y_buffer, u_buffer, 0, key),
+            u,
+        )
+        y = jnp.concatenate([y0[None], y_next], axis=0)
+        return y, means
+
+    def sample_batch(self, params, y0, u, key):
+        """Vectorize full-trajectory sampling over trials."""
+        return vmap(
+            lambda trial_y0, trial_u, trial_key: self.sample_trajectory(
+                params, trial_y0, trial_u, trial_key
+            ),
+            in_axes=(0, 0, 0),
+        )(y0, u, key)
+
+    def set_params(self, params):
+        self.params = params
     
 
 # %%

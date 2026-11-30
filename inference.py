@@ -420,6 +420,154 @@ def infer(
 
 
 # %%
+def infer_history(
+        key: jxr.PRNGKey,
+        joint,
+        y: Float[Array, "num_batches num_timesteps_plus_one emission_dim"],
+        u: Float[Array, "num_batches num_timesteps stim_dim"],
+        n_iter: int = 100,
+        step_size: float = .1,
+        b1: float = .8,
+        b2: float = .9,
+    ):
+    """Fit a history-response model with a variational latent representation.
+
+    The encoder parameterizes the posterior mean of ``q(z_t | history_t)``
+    and a shared diagonal scale is learned across time. The response and
+    likelihood define ``p(y_{t+1} | z_t, u_t)``, with a standard normal prior
+    on each ``z_t``.
+    """
+    num_trials, num_steps = y.shape[0], u.shape[1]
+    log_scale = jnp.zeros(joint.encoder.representation_dim)
+    params = (joint.encoder.params, joint.response.params, log_scale)
+    opt_init, opt_update, get_params = optimizers.adam(
+        step_size, b1=b1, b2=b2
+    )
+    opt_state = opt_init(params)
+
+    def trajectory_elbo(params, y_trial, u_trial, trial_key):
+        encoder_params, response_params, log_scale = params
+        z_scale = jnp.exp(log_scale)
+        initial_history = (
+            jnp.zeros(
+                (joint.encoder.max_history, joint.encoder.N),
+                dtype=y_trial.dtype,
+            ).at[0].set(y_trial[0]),
+            jnp.zeros(
+                (joint.encoder.max_history, joint.encoder.M),
+                dtype=u_trial.dtype,
+            ),
+            0,
+        )
+        step_keys = jxr.split(trial_key, num_steps)
+
+        def step(carry, values):
+            y_history, u_history, time_index = carry
+            intervention, y_next, sample_key = values
+            z_mean = joint.encoder.encode_padded(
+                encoder_params, y_history, u_history
+            )
+            z = z_mean + z_scale * jxr.normal(sample_key, z_mean.shape)
+            mean = joint.response(response_params, z, intervention)
+            log_likelihood = joint.likelihood.log_prob(
+                joint.likelihood.params, mean, y=y_next
+            )
+            kl = 0.5 * jnp.sum(
+                z_scale ** 2 + z_mean ** 2 - 1.0 - 2.0 * log_scale
+            )
+            y_history = y_history.at[time_index + 1].set(y_next)
+            u_history = u_history.at[time_index].set(intervention)
+            return (
+                y_history,
+                u_history,
+                time_index + 1,
+            ), log_likelihood - kl
+
+        _, elbo_terms = jax.lax.scan(
+            step,
+            initial_history,
+            (u_trial, y_trial[1:], step_keys),
+        )
+        return elbo_terms.sum()
+
+    def loss(params, key):
+        trial_keys = jxr.split(key, num_trials)
+        elbos = vmap(
+            lambda y_trial, u_trial, trial_key: trajectory_elbo(
+                params, y_trial, u_trial, trial_key
+            ),
+            in_axes=(0, 0, 0),
+        )(y, u, trial_keys)
+        return -elbos.mean()
+
+    @jit
+    def update(params, key, iteration, opt_state):
+        loss_value, gradients = value_and_grad(loss)(params, key)
+        opt_state = opt_update(iteration, gradients, opt_state)
+        return loss_value, opt_state, get_params(opt_state)
+
+    params = get_params(opt_state)
+    pbar = trange(n_iter)
+    pbar.set_description('jit compiling ...')
+    losses = []
+
+    for iteration in pbar:
+        key, fit_key = jxr.split(key)
+        loss_value, opt_state, params = update(
+            params, fit_key, iteration, opt_state
+        )
+        losses.append(loss_value)
+        if iteration % 10 == 0:
+            pbar.set_description('Negative ELBO: {:.2f}'.format(loss_value))
+
+    joint.encoder.params, joint.response.params, variational_log_scale = params
+    joint.params = (
+        joint.encoder.params,
+        joint.response.params,
+        joint.likelihood.params,
+    )
+    return losses, variational_log_scale
+
+
+def history_conditional_means(joint, y, u):
+    """Compute teacher-forced conditional means from a fitted history model."""
+    encoder_params, response_params, _ = joint.params
+
+    def trajectory_means(y_trial, u_trial):
+        initial_history = (
+            jnp.zeros(
+                (joint.encoder.max_history, joint.encoder.N),
+                dtype=y_trial.dtype,
+            ).at[0].set(y_trial[0]),
+            jnp.zeros(
+                (joint.encoder.max_history, joint.encoder.M),
+                dtype=u_trial.dtype,
+            ),
+            0,
+        )
+
+        def step(carry, values):
+            y_history, u_history, time_index = carry
+            intervention, y_next = values
+            z = joint.encoder.encode_padded(
+                encoder_params, y_history, u_history
+            )
+            mean = joint.response(response_params, z, intervention)
+            y_history = y_history.at[time_index + 1].set(y_next)
+            u_history = u_history.at[time_index].set(intervention)
+            return (
+                y_history,
+                u_history,
+                time_index + 1,
+            ), mean
+
+        _, means = jax.lax.scan(step, initial_history, (u_trial, y_trial[1:]))
+        return means
+
+    return vmap(trajectory_means, in_axes=(0, 0))(y, u)
+
+
+# %%
 def solve_lds(
         key: jxr.PRNGKey,
         joint: fLDS,
