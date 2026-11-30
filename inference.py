@@ -15,7 +15,7 @@ import flax.linen as nn
 import jax
 
 from models import fLDS
-from params import ParamsVariationalLSTM
+from params import ParamsVariationalLSTM, ParamsStructuredVariationalTransformer
 from jaxtyping import Array, Float
 
 # %%
@@ -186,6 +186,142 @@ class AmortizedTransformer(VariationalLSTM):
             theta_scale=theta_scale,
             B=jnp.zeros((D, M))
         )
+
+
+# %%
+class StructuredAmortizedTransformer(VariationalLSTM):
+    """
+    A structured variational posterior that uses a Transformer to parameterize
+    a time-varying Linear Dynamical System (LDS). This models temporal correlations
+    in the posterior, q(x | y, u), avoiding the issues of mean-field posteriors.
+    """
+    def __init__(self, D: int, N: int, M: int, key: jxr.PRNGKey, interventional: bool, H: int = 64, num_heads: int = 4, num_layers: int = 2, T: int = 10):
+        super(StructuredAmortizedTransformer, self).__init__(shape=(1, T, D), interventional=interventional)
+        
+        # Define network architectures
+        self.f_base = [
+            nn.Dense(H),
+            TransformerEncoder(num_layers=num_layers, num_heads=num_heads, qkv_features=H//num_heads, mlp_dim=H*2),
+        ]
+        # Initialize A to identity, b to zero, mu to zero, scales to small positive constants
+        # This prevents exponential explosion of latent states at initialization.
+        self.f_A = [nn.Dense(D*D, kernel_init=jax.nn.initializers.zeros, bias_init=lambda k, s, d: jnp.eye(D, dtype=d).flatten())]
+        self.f_b = [nn.Dense(D, kernel_init=jax.nn.initializers.zeros)]
+        self.f_Q = [nn.Dense(D, kernel_init=jax.nn.initializers.zeros, bias_init=jax.nn.initializers.constant(-2.0)), lambda x: nn.softplus(x) + 1e-4] 
+        self.f_x0_mu = [nn.Dense(D, kernel_init=jax.nn.initializers.zeros)]
+        self.f_x0_log_diag_Q = [nn.Dense(D, kernel_init=jax.nn.initializers.zeros, bias_init=jax.nn.initializers.constant(-2.0))]
+
+        # Initialize parameters
+        k_base, k_A, k_b, k_Q, k_x0_mu, k_x0_log_diag_Q, key = jxr.split(key, 7)
+
+        # Input shapes for initialization
+        base_in_shape = [(1, T, M+N), (1, T, H)]
+        head_in_shape = [(1, T, H)]
+        h0_in_shape = [(1, H)]
+
+        theta_base = self.init(k_base, self.f_base, base_in_shape)
+        theta_A = self.init(k_A, self.f_A, head_in_shape)
+        theta_b = self.init(k_b, self.f_b, head_in_shape)
+        theta_Q = self.init(k_Q, self.f_Q, head_in_shape)
+        
+        theta_x0_mu = self.init(k_x0_mu, self.f_x0_mu, h0_in_shape)
+        theta_x0_log_diag_Q = self.init(k_x0_log_diag_Q, self.f_x0_log_diag_Q, h0_in_shape)
+
+        self.params = ParamsStructuredVariationalTransformer(
+            theta_base=theta_base,
+            theta_A=theta_A,
+            theta_b=theta_b,
+            theta_Q=theta_Q,
+            theta_x0_mu=theta_x0_mu,
+            theta_x0_log_diag_Q=theta_x0_log_diag_Q,
+            B=jnp.zeros((D, M))
+        )
+
+    def get_posterior_params(self, params: ParamsStructuredVariationalTransformer, y, u):
+        """
+        Runs the recognition network to get the parameters of the time-varying
+        LDS posterior.
+        """
+        data = jnp.hstack((y,u))[None] # Add batch dim
+        
+        # Run base transformer
+        h = self._apply(params.theta_base, self.f_base, data) # (1, T, H)
+        
+        # Get time-varying posterior LDS parameters from heads
+        D = self.shape[-1]
+        A_flat = self._apply(params.theta_A, self.f_A, h)
+        A = A_flat.reshape(h.shape[1], D, D) # (T, D, D)
+        
+        b = self._apply(params.theta_b, self.f_b, h)[0] # (T, D)
+        
+        scale = self._apply(params.theta_Q, self.f_Q, h)[0] # (T, D)
+        
+        # For initial state, take features from the first time step
+        h0 = h[:, 0, :] # (1, H)
+        x0_mu = self._apply(params.theta_x0_mu, self.f_x0_mu, h0)[0] # (D,)
+        x0_log_scale = self._apply(params.theta_x0_log_diag_Q, self.f_x0_log_diag_Q, h0)[0] # (D,)
+        x0_scale = jnp.exp(x0_log_scale)
+        
+        return A, b, scale, x0_mu, x0_scale
+
+    def __call__(self, params: ParamsStructuredVariationalTransformer, key: jxr.PRNGKey, y, u):
+        """
+        Samples from the structured posterior q(x|y,u) and computes its log probability.
+        """
+        A, b, scale, x0_mu, x0_scale = self.get_posterior_params(params, y, u)
+        T, D = y.shape[0], self.shape[-1]
+
+        k0, key = jxr.split(key)
+        
+        # Sample initial state and get its log prob
+        x0_dist = dist.Normal(x0_mu, x0_scale)
+        x0_sample = x0_dist.sample(k0)
+        lp0 = x0_dist.log_prob(x0_sample)
+        
+        # Define the scan function for sampling and log prob
+        def sample_step(carry, t):
+            x_prev, key_t = carry
+            k_t, key_next = jxr.split(key_t)
+            
+            # Transition is from t-1 to t. For x_t, we use params at t-1.
+            mu_t = A[t-1] @ x_prev + b[t-1]
+            scale_t = scale[t-1]
+            
+            x_t_dist = dist.Normal(mu_t, scale_t)
+            x_t = x_t_dist.sample(k_t)
+            lp_t = x_t_dist.log_prob(x_t)
+            
+            return (x_t, key_next), (x_t, lp_t)
+
+        # Run the scan over time steps 1 to T
+        initial_carry = (x0_sample, key)
+        _, (x_samples_scan, lp_scan) = jax.lax.scan(
+            sample_step, initial_carry, jnp.arange(1, T)
+        )
+        
+        # Combine initial state with the rest of the samples
+        x_sample = jnp.vstack([x0_sample[None, :], x_samples_scan])
+        log_prob = jnp.vstack([lp0[None, :], lp_scan])
+
+        return x_sample, log_prob
+
+    def posterior_mean(self, params: ParamsStructuredVariationalTransformer, y, u):
+        """
+        Computes the mean of the posterior distribution E[x_t] by running a
+        forward filter.
+        """
+        A, b, scale, x0_mu, x0_scale = self.get_posterior_params(params, y, u)
+        T, D = y.shape[0], self.shape[-1]
+        
+        def filter_step(mu_prev, t):
+            mu_t = A[t-1] @ mu_prev + b[t-1]
+            return mu_t, mu_t
+            
+        _, mu_scan = jax.lax.scan(filter_step, x0_mu, jnp.arange(1, T))
+        
+        posterior_mean_traj = jnp.vstack([x0_mu[None, :], mu_scan])
+        
+        return posterior_mean_traj
 
 
 # %%

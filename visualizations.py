@@ -354,8 +354,8 @@ def plot_performance(
     plt.grid(False)
 
     if save:
-        plt.savefig(file+key+'.png',format='png', bbox_inches='tight')
-        plt.savefig(file+key+'.pdf',format='pdf', bbox_inches='tight')
+        plt.savefig(file+'.png',format='png', bbox_inches='tight')
+        plt.savefig(file+'.pdf',format='pdf', bbox_inches='tight')
         plt.close('all')
     else:
         plt.show()

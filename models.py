@@ -294,7 +294,7 @@ class LinearDynamics:
             else:
                 mu = (1-self.dt)*xs[-1]+(self.dt)*(A@xs[-1])+inp
             
-            xs = jnp.row_stack((xs[1:],mu))
+            xs = jnp.vstack((xs[1:],mu))
 
             return xs, None
         
@@ -337,7 +337,7 @@ class LinearDynamics:
                 mu, scale_tril=params.scale_tril
                 ).sample(k1)
             
-            xs = jnp.row_stack((xs[1:],x_new))
+            xs = jnp.vstack((xs[1:],x_new))
 
             return (xs,k), None
         
@@ -379,7 +379,7 @@ class LinearDynamics:
                 mu,scale_tril=params.scale_tril
                 ).log_prob(x_new)
 
-            xs = jnp.row_stack((xs[1:],x_new))
+            xs = jnp.vstack((xs[1:],x_new))
 
             return (xs, lp), None
         
@@ -404,6 +404,12 @@ class LinearDynamics:
         self.params = params
         self.initial.params = params.initial
 
+        
+    def _drift(self, params: ParamsLinearDynamics, x):
+        return jnp.einsum('mn,bn->bm', params.A, x) - x
+        # return params.A@x - x
+
+
 
 # %%
 class AnalyticMLPDynamics:
@@ -416,6 +422,7 @@ class AnalyticMLPDynamics:
             initial: InitialCondition, 
             params: ParamsMLPDynamics,
             dt: float = .1, 
+            sparsity: float = .1,
             train_B: bool = False,
             interventional: bool = True,
             hidden_dim: int = 100,
@@ -430,6 +437,7 @@ class AnalyticMLPDynamics:
             initial (InitialCondition): Initial distribution.
             params (ParamsMLPDynamics): Parameters for the MLP dynamics.
             dt (float, optional): Discretization. Defaults to .1.
+            sparsity (float, optional): Sparsity of the B matrix. Defaults to .1.
             train_B (bool, optional): Makes B trainable.
             interventional (bool, optional): Whether to use hard interventions.
             hidden_dim (int): Hidden dimension of the MLP.
@@ -443,6 +451,7 @@ class AnalyticMLPDynamics:
         self.M = M 
         self.dt = dt 
         self.initial = initial
+        self.sparsity = sparsity
         self.interventional = interventional
 
         # Create MLP for drift
@@ -500,7 +509,7 @@ class AnalyticMLPDynamics:
             else:
                 mu = (1-self.dt)*xs[-1]+(self.dt)*drift+inp
             
-            xs = jnp.row_stack((xs[1:],mu))
+            xs = jnp.vstack((xs[1:],mu))
 
             return xs, None
         
@@ -545,7 +554,7 @@ class AnalyticMLPDynamics:
                 mu, scale_tril=params.scale_tril
                 ).sample(k1)
             
-            xs = jnp.row_stack((xs[1:],x_new))
+            xs = jnp.vstack((xs[1:],x_new))
 
             return (xs,k), None
         
@@ -589,7 +598,7 @@ class AnalyticMLPDynamics:
                 mu,scale_tril=params.scale_tril
                 ).log_prob(x_new)
 
-            xs_carry = jnp.row_stack((xs_carry[1:],x_new))
+            xs_carry = jnp.vstack((xs_carry[1:],x_new))
 
             return (xs_carry, lp), None
         
@@ -608,7 +617,7 @@ class AnalyticMLPDynamics:
     
     def log_prior(self, params: ParamsMLPDynamics):
         if params.B is None: return jnp.array([0.])
-        return jnp.array([0.])
+        return -jnp.abs(params.B).sum()/self.sparsity
 
     def set_params(self, params: ParamsMLPDynamics):
         self.params = params
