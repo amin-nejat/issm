@@ -28,6 +28,12 @@ class ParamsLinearDynamics(NamedTuple):
     B: Float[Array, "input_dim state_dim"]
     initial: ParamsNormal
 
+class ParamsMLPDynamics(NamedTuple):
+    scale_tril: Float[Array, "state_dim state_dim"]
+    mlp_params: tuple
+    B: Float[Array, "input_dim state_dim"]
+    initial: ParamsNormal
+
 class ParamsfLDS(NamedTuple):
     emissions: ParamsNNEmissions
     dynamics: ParamsLinearDynamics
@@ -36,4 +42,13 @@ class ParamsfLDS(NamedTuple):
 class ParamsVariationalLSTM(NamedTuple):
     theta_mu: tuple
     theta_scale: tuple
+    B: Float[Array, "input_dim state_dim"]
+
+class ParamsStructuredVariationalTransformer(NamedTuple):
+    theta_base: tuple
+    theta_A: tuple
+    theta_b: tuple
+    theta_Q: tuple
+    theta_x0_mu: tuple
+    theta_x0_log_diag_Q: tuple
     B: Float[Array, "input_dim state_dim"]
